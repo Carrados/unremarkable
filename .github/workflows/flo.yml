@@ -6,14 +6,26 @@
 # the site Worker), or by hand from the Actions tab. If there is no work, it stops before Claude starts, so no
 # tokens are used.
 #
-# Flo proves who she is to Cloud Dancer with this run's GitHub identity token ("id-token: write"): no secret.
-# Secrets (Settings > Secrets and variables > Actions):
-#   CLAUDE_CODE_OAUTH_TOKEN  for Claude, from the owner's Claude subscription
+# Two jobs, on two machines, so that the agent never holds a key that can change anything (the same shape as
+# Cloud Dancer's run):
+#   flo    the agent. She has no GitHub token that can push or merge: only this run's own read-only token.
+#          What she finishes she leaves in flo-out/: her branch as a git bundle (request-<id>.bundle) and a
+#          hand-in file (posted-<id>.json).
+#   post   no model. It holds the push key. It checks every file her branch changes is inside the site's flow
+#          folders (`flow` in dancer/sites.js), pushes it to flo/request-<id>, opens the pull request and calls
+#          `posted` (flo/post.mjs). The Worker checks the files again with GitHub and merges that commit.
+#          It runs in the flo-post environment, so its identity token says so: the Worker takes `posted` only
+#          from a token that does, and the agent's job, which has no environment, can't mint one.
 #
-# Flow is off on every site for now (`flow` in dancer/sites.js), and the Worker refuses to merge anything she
-# hands in while it is. She holds no token that can push or merge: only this run's own read-only token. Before
-# flow is turned on for a site, give her run the same shape as Cloud Dancer's (an agent job with no keys, and a
-# job with no model that pushes her branch), not PHIX_GITHUB_TOKEN back.
+# This repo is public, and so are its Actions logs. What an owner asked for is never printed here.
+#
+# Both jobs prove who they are to the API with the run's GitHub identity token ("id-token: write"): no secret.
+# Secrets (Settings > Secrets and variables > Actions):
+#   CLAUDE_CODE_OAUTH_TOKEN  for Claude, from the owner's Claude subscription (flo job only)
+#   PHIX_GITHUB_TOKEN        pushes her branch and opens the pull request (post job only). Nothing here merges.
+#
+# Flow is off on every site for now (`flow` in dancer/sites.js): the post job refuses to push anything, and the
+# Worker refuses to merge anything, while it is.
 
 name: Flo
 
@@ -34,6 +46,10 @@ jobs:
   flo:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      n: ${{ steps.claim.outputs.n }}
+      # Set before the agent starts, so she can't change which requests the post job looks at.
+      work: ${{ steps.claim.outputs.work }}
     steps:
       - uses: actions/checkout@v4
 
@@ -41,13 +57,14 @@ jobs:
         with:
           node-version: 22
 
+      # Only the request numbers are printed: the owners' words stay out of the public log.
       - name: Claim the work
         id: claim
         run: |
           node flo/api.mjs claim > flo-work.json
-          # This repo's logs are public: print the request numbers, never the owners' words.
           echo "Claimed requests: $(jq -c '[.work[].id]' flo-work.json)"
           echo "n=$(jq '.work | length' flo-work.json)" >> "$GITHUB_OUTPUT"
+          echo "work=$(jq -c '[.work[] | {id, site, repo}]' flo-work.json)" >> "$GITHUB_OUTPUT"
 
       - name: Commit as Carrados
         if: steps.claim.outputs.n != '0'
@@ -56,6 +73,7 @@ jobs:
           git config --global user.email "200772005+Carrados@users.noreply.github.com"
 
       # No token that can push or merge: only this run's read-only token.
+      # She may call step, fabric and stuck; `posted` is the post job's to call.
       - uses: anthropics/claude-code-action@v1
         if: steps.claim.outputs.n != '0'
         with:
@@ -71,3 +89,49 @@ jobs:
             --model claude-opus-5-5
             --max-turns 150
             --allowedTools "Read,Edit,Write,Glob,Grep,Bash(node flo/api.mjs step:*),Bash(node flo/api.mjs fabric:*),Bash(node flo/api.mjs stuck:*),Bash(node build.mjs:*),Bash(curl:*),Bash(git:*),Bash(cd:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(find:*),Bash(diff:*),Bash(mkdir:*),Bash(cp:*),Bash(mv:*),Bash(pwd),Bash(jq:*),Bash(echo:*),Bash(sleep:*),Bash(date:*)"
+
+      # Her branch and what she understood and did, for the post job. It says no more than the pull request will.
+      - name: Keep what she handed in
+        if: always() && steps.claim.outputs.n != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: flo-out
+          path: |
+            flo-out/posted-*.json
+            flo-out/request-*.bundle
+          if-no-files-found: ignore
+          retention-days: 1
+
+  # A fresh machine with no model on it: the only place the push key is used.
+  post:
+    needs: flo
+    if: always() && needs.flo.outputs.n != '' && needs.flo.outputs.n != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: flo-post
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # main, as this run started on: flo/post.mjs, flo/api.mjs and dancer/sites.js come from here, never from her branch.
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Fetch what she handed in
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: flo-out
+          path: ${{ runner.temp }}/handin
+
+      - name: Push her branches and hand them in
+        env:
+          WORK: ${{ needs.flo.outputs.work }}
+          HANDIN_DIR: ${{ runner.temp }}/handin
+          PUSH_TOKEN: ${{ secrets.PHIX_GITHUB_TOKEN }}
+        run: |
+          mkdir -p "$HANDIN_DIR"
+          node flo/post.mjs

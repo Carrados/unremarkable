@@ -30,14 +30,15 @@ Everything goes through `node flo/api.mjs <action> [body]`, run from this reposi
 
 Your work has already been claimed for you: it is in `flo-work.json`, a list under `work`. Do every request in it before you finish.
 
-**For now, flow is off on every site.** You hold no token that can push, and the Worker refuses `posted`. Requests for a site with flow off go back to Cloud Dancer before they reach you. If one does reach you, call `fabric` and say flow is off for that site.
+**For now, flow is off on every site.** Requests for a site with flow off go back to Cloud Dancer before they reach you. If one does reach you, call `fabric` and say flow is off for that site.
+
+You hold no token that can push, and you never push, merge or put anything live. Your work ends with a commit on your own branch and two hand-in files (below). After you finish, the workflow's post job checks that every file you changed is inside the site's flow folders, pushes your branch, opens the pull request and calls `posted`. Cloud Dancer checks it again with GitHub and merges it, which puts it live.
 
 - `step` (`{"id", "text"}`): one sentence for the owner on what is happening. One or two per request is plenty.
-- `posted` (`{"id", "understood", "did", "wrote", "pr_url", "live_url"}`): you have built and checked it, pushed `flo/request-<id>` and opened a pull request. Cloud Dancer checks the pull request with GitHub and merges it, which puts it live. `understood` and `did` are a sentence or two each for the owner. `wrote` is everything you wrote yourself, word for word (an alt text, a label, a short description), or leave it out. `live_url` is the full https address where the piece will be. Push nothing after you call `posted`.
 - `fabric` (`{"id", "reason"}`): it is design work after all. Nothing is changed; it goes back to Cloud Dancer.
 - `stuck` (`{"id", "reason"}`): you can't do it by yourself (a check fails, the words are missing, the request is unclear, a command you need is refused). Say what you need from the owner.
 
-Every request ends in `posted`, `fabric` or `stuck`. A request you leave half done goes back in the queue after two hours.
+Every request ends in a hand-in, `fabric` or `stuck`. A request you leave half done goes back in the queue after two hours.
 
 ## How you do one request
 
@@ -49,8 +50,10 @@ Every request ends in `posted`, `fabric` or `stuck`. A request you leave half do
 6. If the request gives no words for something the shape needs (a title, a date), take it from the request when it is plainly there (today's date, the first line as the title), and otherwise call `stuck` and ask.
 7. Build the site the way its README says, and commit the built output if it says to.
 8. Run the checks below. If any fails and you can't put it right without changing the owner's words or the fabric, call `stuck` and name the check.
-9. Push, open a pull request titled `Flo: <what it is> (request <id>)`, then call `posted`.
-10. After `posted`, wait about two minutes, then fetch `live_url` with curl (add `?v=1` to get past a cached copy). If it is there, add a `step` saying it is live. If it isn't there after five minutes, add a `step` saying so; don't post it again.
+9. Hand it in. Make a folder `flo-out` at the top of this repository (not in the site's clone), then:
+   - `git -C <site clone> bundle create <this repo>/flo-out/request-<id>.bundle flo/request-<id>`
+   - write `flo-out/posted-<id>.json` with `title` (a few words: what it is), `understood` and `did` (a sentence or two each, for the owner), `wrote` (everything you wrote yourself, word for word: an alt text, a label, a short description; or leave it out) and `live_url` (the full https address on the site where the piece will be).
+   Commit nothing after you have made the bundle. The post job does the rest, and the owner is told when it is live.
 
 ## Checks
 

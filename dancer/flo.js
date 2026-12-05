@@ -18,15 +18,20 @@
 //
 //   claim    up to three flow requests to work on, marked as hers
 //   step     one sentence on what is happening, for the owner
-//   posted   she has put it on a branch with a pull request; Cloud Dancer checks it with GitHub and merges it
+//   posted   her branch is pushed with a pull request; Cloud Dancer checks it with GitHub and merges it
+//            (called by the post job, which holds the push key and runs no model, never by the agent)
 //   fabric   it is design work after all, not flow: it goes back to Cloud Dancer to do on a preview copy
 //   stuck    she can't do it by herself: the owner is told why
 
-import { SITES, flowOn } from './sites.js';
+import { SITES, flowOn, inFlow } from './sites.js';
 
 export const AUDIENCE = 'https://dancer.unremarkable.me';
 export const FLO_WORKFLOW = 'Carrados/unremarkable/.github/workflows/flo.yml@refs/heads/main';
 export const DANCER_WORKFLOW = 'Carrados/unremarkable/.github/workflows/dancer.yml@refs/heads/main';
+// The jobs with no model in them, that hold the keys, run in these GitHub environments. Only they can get an
+// identity token that says so: the agent's job has no environment. So the Worker can tell them apart.
+export const FLO_POST_ENV = 'flo-post';
+export const DANCER_PREVIEW_ENV = 'dancer-preview';
 const ISSUER = 'https://token.actions.githubusercontent.com';
 const PER_RUN = 3;
 const STALE_HOURS = 2;
@@ -43,13 +48,15 @@ const b64 = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + 
 const decode = s => JSON.parse(new TextDecoder().decode(b64(s)));
 
 // What the token says must be true. Returns what's wrong, or '' when it's the run named by `workflow`.
+// With `environment`, it must also come from the job that runs in that GitHub environment.
 // Exported for the tests.
-export function checkClaims(c, at = Date.now() / 1000, workflow = FLO_WORKFLOW) {
+export function checkClaims(c, at = Date.now() / 1000, workflow = FLO_WORKFLOW, environment) {
   if (!c || c.iss !== ISSUER) return 'not a GitHub Actions token';
   if ((Array.isArray(c.aud) ? !c.aud.includes(AUDIENCE) : c.aud !== AUDIENCE)) return 'meant for someone else';
   if (!(c.exp > at) || (c.nbf && c.nbf > at + 60)) return 'out of date';
   if (c.repository !== 'Carrados/unremarkable') return 'from another repository';
   if (c.job_workflow_ref !== workflow) return 'from another workflow, or not from main';
+  if (environment && c.environment !== environment) return `not from the job in the ${environment} environment`;
   return '';
 }
 
@@ -64,7 +71,7 @@ async function key(kid) {
   return k ? crypto.subtle.importKey('jwk', k, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']) : null;
 }
 
-export async function whoIs(request, workflow = FLO_WORKFLOW) {
+export async function whoIs(request, workflow = FLO_WORKFLOW, environment) {
   const m = /^Bearer ([\w-]+)\.([\w-]+)\.([\w-]+)$/.exec(request.headers.get('Authorization') || '');
   if (!m) return 'no token';
   let head, claims;
@@ -74,7 +81,7 @@ export async function whoIs(request, workflow = FLO_WORKFLOW) {
   if (!k) return 'unknown key';
   const ok = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', k, b64(m[3]), new TextEncoder().encode(`${m[1]}.${m[2]}`));
   if (!ok) return 'bad signature';
-  return checkClaims(claims, Date.now() / 1000, workflow);
+  return checkClaims(claims, Date.now() / 1000, workflow, environment);
 }
 
 // ---- GitHub, through the site Worker's door ---------------------------------------------------------
@@ -129,6 +136,21 @@ export function checkPull(pr, repo, id, prefix = 'flo') {
   return '';
 }
 
+// Every file a pull request changes, as GitHub lists them (with the old name of a renamed file), or null if
+// GitHub wouldn't say. GitHub lists at most 3000.
+export async function changedFiles(env, repo, number) {
+  const files = [];
+  for (let page = 1; page <= 30; page++) {
+    const res = await github(env, 'GET', `/repos/${repo}/pulls/${number}/files?per_page=100&page=${page}`);
+    if (!res.ok) return null;
+    const list = await res.json();
+    if (!Array.isArray(list)) return null;
+    for (const f of list) { files.push(f.filename); if (f.previous_filename) files.push(f.previous_filename); }
+    if (list.length < 100) return files;
+  }
+  return null;
+}
+
 // A live address on the request's own site, or null.
 export function liveOn(site, raw) {
   try {
@@ -153,9 +175,10 @@ export async function tell(env, r, subject, body, from = 'Flo, at Cloud Dancer')
 
 export async function floApi(request, env) {
   if (request.method !== 'POST') return json({ error: 'Use POST.' }, 405);
-  const wrong = await whoIs(request).catch(e => `could not check: ${e.message}`);
-  if (wrong) { console.error('Flo API refused:', wrong); return json({ error: 'Not authorised.' }, 401); }
   const action = new URL(request.url).pathname.replace(/^\/flo\/api\//, '').replace(/\/$/, '');
+  // `posted` puts flow live, so only the post job may call it, not the agent.
+  const wrong = await whoIs(request, FLO_WORKFLOW, action === 'posted' ? FLO_POST_ENV : undefined).catch(e => `could not check: ${e.message}`);
+  if (wrong) { console.error('Flo API refused:', wrong); return json({ error: 'Not authorised.' }, 401); }
   let b = {};
   try { b = await request.json(); } catch { /* an empty body is fine for claim */ }
   return act(action, b, env);
@@ -213,6 +236,11 @@ export async function act(action, b, env) {
     const pull = await res.json();
     const bad = checkPull(pull, repo, r.id);
     if (bad) return json({ error: bad }, 400);
+    // Flow may only change the site's flow folders. Asked of GitHub, not taken from the hand-in.
+    const files = await changedFiles(env, repo, pr[2]);
+    if (!files) return json({ error: 'GitHub wouldn\'t list the files the pull request changes. Nothing went live.' }, 502);
+    const outside = files.find(f => !inFlow(r.site, f));
+    if (!files.length || outside) return json({ error: outside ? `The pull request changes ${outside}, which is outside ${r.site}'s flow folders. Nothing went live. Call fabric, so it is done on a preview copy.` : 'The pull request changes nothing. Nothing went live.' }, 400);
     // Merge exactly the commit that was checked. Merging publishes (Cloudflare Workers Builds).
     const m = await github(env, 'PUT', `/repos/${repo}/pulls/${pr[2]}/merge`, { merge_method: 'merge', commit_title: `Flo: request ${r.id} (${r.site})`, sha: pull.head.sha });
     if (!m.ok) {

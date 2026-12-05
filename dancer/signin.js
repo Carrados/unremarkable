@@ -1,7 +1,7 @@
 // Signing in to Cloud Dancer: the page an owner meets once, when they add the connector to their agent.
 //
 // There is no account and no password. The owner gives the email address their site is registered to,
-// Cloud Dancer sends that address a six-figure code, and the code proves it is them. After that their
+// Cloud Dancer sends that address an eight-figure code, and the code proves it is them. After that their
 // agent holds the proof, and they don't meet this page again unless they remove the connector.
 //
 // The page is on Cloud Dancer's own address, never on the owner's site. While it is open it sets one
@@ -12,9 +12,15 @@ import { AuthorizationError, CimdFetchError } from '@cloudflare/workers-oauth-pr
 
 export const SCOPE = 'dancer:owner';
 const CODE_MINUTES = 10;
+const DIGITS = 8;
 const MAX_WRONG = 5;      // wrong codes before the code stops working
 const MAX_SENDS = 3;      // codes sent for one sign-in
 const MAX_PER_HOUR = 6;   // codes sent to one address in an hour
+// Wrong codes for one address in a UK day, across every sign-in. With eight figures, that is 20 guesses a day
+// out of a hundred million: about one chance in 14,000 a year. Reaching it stops sign-in for that address until
+// the next day, and Unremarkable is emailed, as it is when an owner's address reaches the hourly limit, because
+// either can mean someone is trying to get in, or to keep the owner out. Owners already signed in are not affected.
+const MAX_WRONG_PER_DAY = 20;
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 
@@ -87,12 +93,12 @@ ${problem(v.error)}${whoAsks(d)}
 
 function codePage(handle, email, v = {}) {
   return page(v.error ? 'Error: Enter your code' : 'Enter your code', `<h1>Enter your code</h1>
-${problem(v.error)}<p>If ${esc(email)} is the address a site is registered to, a six-figure code is on its way to it. It works for ${CODE_MINUTES} minutes.</p>
+${problem(v.error)}<p>If ${esc(email)} is the address a site is registered to, an eight-figure code is on its way to it. It works for ${CODE_MINUTES} minutes.</p>
 <form method="post" action="/authorize">
 <input type="hidden" name="handle" value="${esc(handle)}">
 <input type="hidden" name="step" value="code">
 <label for="code">The code from the email</label>
-<p class="hint" id="code-hint">Six figures. Spaces don't matter.</p>
+<p class="hint" id="code-hint">Eight figures. Spaces don't matter.</p>
 <input type="text" id="code" name="code" required maxlength="12" inputmode="numeric" autocomplete="one-time-code" aria-describedby="code-hint" autofocus>
 <p><button type="submit" name="decision" value="allow">Sign in and allow</button></p>
 </form>
@@ -123,10 +129,16 @@ function same(a, b) {
   return d === 0;
 }
 
+// Eight figures, evenly spread: values past the last whole hundred million are drawn again.
 export function newCode() {
-  const n = crypto.getRandomValues(new Uint32Array(1))[0] % 1000000;
-  return String(n).padStart(6, '0');
+  const limit = Math.floor(2 ** 32 / 1e8) * 1e8;
+  let n;
+  do { n = crypto.getRandomValues(new Uint32Array(1))[0]; } while (n >= limit);
+  return String(n % 1e8).padStart(DIGITS, '0');
 }
+
+// The code as it is written in the email: two groups of four, so it is easy to read and to hear.
+export const spaced = code => `${code.slice(0, 4)} ${code.slice(4)}`;
 
 export const cleanEmail = raw => {
   const e = String(raw || '').trim().toLowerCase().slice(0, 320);
@@ -137,7 +149,7 @@ const dry = env => env.DANCER_DRY_RUN === '1';
 
 async function sendCode(env, email, code, d) {
   const text = [
-    `Your code for Cloud Dancer is ${code.slice(0, 3)} ${code.slice(3)}.`,
+    `Your code for Cloud Dancer is ${spaced(code)}.`,
     '',
     `It works for ${CODE_MINUTES} minutes. Type it into the page that asked for it.`,
     '',
@@ -154,21 +166,53 @@ async function sendCode(env, email, code, d) {
     return;
   }
   try {
-    await env.OWNER_MAIL.send({ to: email, from: env.DANCER_FROM || 'dancer@unremarkable.me', subject: `${code.slice(0, 3)} ${code.slice(3)} is your Cloud Dancer code`, text });
+    await env.OWNER_MAIL.send({ to: email, from: env.DANCER_FROM || 'dancer@unremarkable.me', subject: `${spaced(code)} is your Cloud Dancer code`, text });
   } catch (e) {
     console.error('Cloud Dancer: the code email failed', e?.message || e);
   }
 }
 
+// Tell Unremarkable, once per address per limit per period, that an owner's address reached a limit.
+async function alert(env, email, kind, period) {
+  const flag = `signin-alert:${await sha256(email)}:${kind}:${period}`;
+  if (await env.OAUTH_KV.get(flag)) return;
+  await env.OAUTH_KV.put(flag, '1', { expirationTtl: 2 * 86400 });
+  const what = kind === 'hour'
+    ? `was sent ${MAX_PER_HOUR} sign-in codes within an hour, so no more will be sent to it until the hour is up.`
+    : `had ${MAX_WRONG_PER_DAY} wrong sign-in codes typed in today, so it can't sign in again until tomorrow, UK time.`;
+  const text = [
+    `The owner's address ${email} ${what}`,
+    '',
+    'Either the owner is having trouble signing in, or someone is trying to sign in as them, or to keep them out.',
+    'Nothing has been changed, and owners who are already signed in are not affected. It may be worth asking the owner.',
+    '',
+    'Cloud Dancer',
+  ].join('\n');
+  if (dry(env) || !env.OWNER_MAIL) { console.log(`[alert to Unremarkable] ${kind} limit for an owner's address`); return; }
+  try {
+    await env.OWNER_MAIL.send({ to: env.ALERT_EMAIL || 'hey@unremarkable.me', from: env.DANCER_FROM || 'dancer@unremarkable.me', subject: 'Cloud Dancer: an owner\'s address reached a sign-in limit', text });
+  } catch (e) {
+    console.error('Cloud Dancer: the alert email failed', e?.message || e);
+  }
+}
+
+// Sending email is slow. Sent after the page has answered, a real owner's page comes back as quickly as anyone
+// else's, so the time it takes says nothing about who is an owner.
+const later = (ctx, promise) => ctx && ctx.waitUntil ? ctx.waitUntil(promise) : promise;
+
 // The state of one sign-in between its steps, kept for ten minutes under a hash of the form's handle.
 const stateKey = async handle => `signin:${await sha256(handle)}`;
-const hourKey = async email => `signin-hour:${await sha256(email)}:${Math.floor(Date.now() / 3600000)}`;
+const hour = () => Math.floor(Date.now() / 3600000);
+const hourKey = async email => `signin-hour:${await sha256(email)}:${hour()}`;
+// The day, UK time, so a limit reached in the evening lasts until midnight there.
+const ukDay = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Europe/London' });
+const dayWrongKey = async email => `signin-wrong:${await sha256(email)}:${ukDay()}`;
 
 async function isOwner(env, email) {
   return !!(await env.DB.prepare('SELECT 1 AS yes FROM owners WHERE email = ? LIMIT 1').bind(email).first());
 }
 
-export async function authorize(request, env) {
+export async function authorize(request, env, ctx) {
   const oauth = env.OAUTH_PROVIDER;
   try {
     if (request.method === 'GET') {
@@ -207,11 +251,18 @@ export async function authorize(request, env) {
       const sentThisHour = Number(await env.OAUTH_KV.get(hk)) || 0;
       const next = { ...state, sends: state.sends + 1, email, wrong: 0, hash: null };
       // An address that isn't an owner's gets the same page and no email, so the page never says who is an owner.
-      if (sentThisHour < MAX_PER_HOUR && await isOwner(env, email)) {
-        const code = newCode();
-        next.hash = await sha256(`${handle}:${code}`);
-        await env.OAUTH_KV.put(hk, String(sentThisHour + 1), { expirationTtl: 3700 });
-        await sendCode(env, email, code, state.d);
+      // No code either once the address has had too many wrong ones today: whether it is an owner's or not, so
+      // the page says nothing about who is an owner. The code page says so when a code is typed in.
+      const wrongToday = Number(await env.OAUTH_KV.get(await dayWrongKey(email))) || 0;
+      if (wrongToday < MAX_WRONG_PER_DAY && await isOwner(env, email)) {
+        if (sentThisHour < MAX_PER_HOUR) {
+          const code = newCode();
+          next.hash = await sha256(`${handle}:${code}`);
+          await env.OAUTH_KV.put(hk, String(sentThisHour + 1), { expirationTtl: 3700 });
+          later(ctx, sendCode(env, email, code, state.d));
+        } else {
+          later(ctx, alert(env, email, 'hour', hour()));
+        }
       }
       await env.OAUTH_KV.put(key, JSON.stringify(next), { expirationTtl: CODE_MINUTES * 60 });
       return codePage(handle, email);
@@ -221,8 +272,17 @@ export async function authorize(request, env) {
       if (!state.email) return startAgain('Give your email address first.');
       const code = String(form.get('code') || '').replace(/\D/g, '');
       const wrong = (state.wrong || 0) + 1;
-      const right = !!state.hash && wrong <= MAX_WRONG && code.length === 6 && same(await sha256(`${handle}:${code}`), state.hash);
+      const dk = await dayWrongKey(state.email);
+      const wrongToday = Number(await env.OAUTH_KV.get(dk)) || 0;
+      if (wrongToday >= MAX_WRONG_PER_DAY) {
+        await env.OAUTH_KV.put(key, JSON.stringify({ ...state, hash: null }), { expirationTtl: CODE_MINUTES * 60 });
+        return codePage(handle, state.email, { error: 'Too many wrong codes have been typed in for this address today, so it can\'t sign in until tomorrow. If that wasn\'t you, Unremarkable has been told.' });
+      }
+      const right = !!state.hash && wrong <= MAX_WRONG && code.length === DIGITS && same(await sha256(`${handle}:${code}`), state.hash);
       if (!right) {
+        // Every wrong code counts against the address for the day, across every sign-in, owner or not.
+        await env.OAUTH_KV.put(dk, String(wrongToday + 1), { expirationTtl: 2 * 86400 });
+        if (wrongToday + 1 >= MAX_WRONG_PER_DAY && await isOwner(env, state.email)) later(ctx, alert(env, state.email, 'day', ukDay()));
         if (wrong >= MAX_WRONG) {
           await env.OAUTH_KV.put(key, JSON.stringify({ ...state, wrong, hash: null }), { expirationTtl: CODE_MINUTES * 60 });
           return codePage(handle, state.email, { error: 'That code has stopped working after too many tries. Send a new code.' });

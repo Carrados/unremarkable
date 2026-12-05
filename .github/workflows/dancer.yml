@@ -14,6 +14,8 @@
 #   preview  no model. It holds the keys. It checks her branch, pushes it to dancer/request-<id>, opens the
 #            pull request, uploads a preview copy and calls `ready` (dancer/preview.mjs). Nothing from her
 #            branch is run, and a branch that touches the workflows or the agents' own files is refused.
+#            It runs in the dancer-preview environment, so its identity token says so: the Worker takes `ready`
+#            only from a token that does, and the agent's job, which has no environment, can't mint one.
 #
 # This repo is public, and so are its Actions logs. What an owner asked for is never printed here.
 #
@@ -107,6 +109,7 @@ jobs:
     if: always() && needs.dancer.outputs.n != '' && needs.dancer.outputs.n != '0'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    environment: dancer-preview
     permissions:
       contents: read
       id-token: write

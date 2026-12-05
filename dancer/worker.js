@@ -40,9 +40,9 @@ const api = {
 };
 
 const site = {
-  fetch(request, env) {
+  fetch(request, env, ctx) {
     const { pathname } = new URL(request.url);
-    if (pathname === '/authorize') return authorize(request, env);
+    if (pathname === '/authorize') return authorize(request, env, ctx);
     if (pathname.startsWith('/flo/api/')) return floApi(request, env);
     if (pathname.startsWith('/dancer/api/')) return dancerApi(request, env);
     if (pathname === '/' && (request.method === 'GET' || request.method === 'HEAD')) {

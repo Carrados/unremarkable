@@ -9,7 +9,8 @@
 //   1. reads her branch out of the bundle, and refuses it if it touches the site's own machinery
 //      (workflows, the agents' rules and code, how the site is deployed) or could move a key
 //   2. pushes it to dancer/request-<id>, and to no other branch, and opens the pull request
-//   3. uploads that commit as a preview copy (wrangler versions upload --preview-alias dancer-<id>)
+//   3. uploads that commit as a preview copy (wrangler versions upload --preview-alias dancer-<id>), with one file
+//      added, dancer-commit.txt, holding the commit, so `ready` and `publish` can check what the preview shows
 //   4. checks the preview answers, then calls `ready`, which emails the owner the preview address
 //
 // Everything Cloud Dancer wrote (the hand-in, the bundle) is treated as data. Nothing from her branch is run:
@@ -24,9 +25,11 @@
 
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync, statSync, readdirSync, lstatSync, mkdtempSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+
+import { VERSION_FILE } from './sites.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
@@ -44,6 +47,14 @@ const MACHINERY = [
 ];
 
 const text = (v, n) => String(v ?? '').trim().slice(0, n);
+
+// The folder of plain files a site's wrangler.jsonc serves (`assets.directory`), inside `dir`, or null.
+export function assetsDir(config, dir) {
+  const m = /"assets"\s*:\s*\{[^}]*?"directory"\s*:\s*"([^"]+)"/s.exec(String(config));
+  if (!m) return null;
+  const root = resolve(dir), out = resolve(root, m[1]);
+  return out.startsWith(root + sep) ? out : null;
+}
 
 // The hand-in, as plain checked values. Throws with words for the owner when it can't be used.
 export function readHandin(raw, id) {
@@ -96,10 +107,10 @@ export function unsafe(dir) {
   return walk(dir);
 }
 
-const git = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+export const git = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 
 // A push with the token, handed to git through its environment so it is never on a command line or in a log.
-function push(dir, repo, sha, branch, token) {
+export function push(dir, repo, sha, branch, token) {
   const basic = Buffer.from(`x-access-token:${token}`).toString('base64');
   execFileSync('git', ['-C', dir, 'push', '-q', `https://github.com/${repo}`, `${sha}:refs/heads/${branch}`], {
     encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
@@ -107,7 +118,7 @@ function push(dir, repo, sha, branch, token) {
   });
 }
 
-async function gh(token, method, path, body) {
+export async function gh(token, method, path, body) {
   const res = await fetch(`https://api.github.com${path}`, {
     method, body: body ? JSON.stringify(body) : undefined,
     headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'cloud-dancer-preview', 'Content-Type': 'application/json' },
@@ -116,11 +127,12 @@ async function gh(token, method, path, body) {
   return res.json();
 }
 
-function api(action, body) {
+// `cli` is the agent's API program from main: dancer/api.mjs here, flo/api.mjs for Flo's post job.
+export function api(action, body, cli = join(HERE, 'api.mjs')) {
   const file = join(mkdtempSync(join(tmpdir(), 'dancer-')), 'body.json');
   writeFileSync(file, JSON.stringify(body));
   // api.mjs prints the API's answer, which repeats nothing the owner wrote.
-  execFileSync('node', [join(HERE, 'api.mjs'), action, file], { stdio: 'inherit' });
+  execFileSync('node', [cli, action, file], { stdio: 'inherit' });
 }
 
 async function one({ id, repo }, env) {
@@ -169,6 +181,11 @@ async function one({ id, repo }, env) {
   if (bad) throw new Error(bad);
   if (pull.head.sha !== sha) throw new Error('The pull request is not at the commit that was handed in.');
   const pr_url = `https://github.com/${repo}/pull/${pull.number}`;
+
+  // The commit, served on the preview copy, so the Worker can check what the owner will see. Never committed.
+  const assets = assetsDir(trusted, dir);
+  if (!assets || !existsSync(assets)) throw new Error('The site\'s wrangler.jsonc names no folder of files to serve, so the preview copy can\'t say which commit it shows. Ask Unremarkable.');
+  writeFileSync(join(assets, VERSION_FILE), `${sha}\n`);
 
   // wrangler runs from its own folder with only what it needs, so nothing in the branch can stand in for it.
   let out;

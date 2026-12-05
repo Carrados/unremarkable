@@ -5,6 +5,7 @@ import { REPOS } from './phix.js';
 // What may pass, as [method, pattern]. `{repo}` must be one of REPOS.
 const ALLOWED = [
   ['GET', /^\/repos\/([^/]+\/[^/]+)\/pulls\/\d+$/],          // look at a pull request
+  ['GET', /^\/repos\/([^/]+\/[^/]+)\/pulls\/\d+\/files\?per_page=100&page=\d{1,2}$/], // the files it changes
   ['PUT', /^\/repos\/([^/]+\/[^/]+)\/pulls\/\d+\/merge$/],   // merge it (publishing)
   ['PATCH', /^\/repos\/([^/]+\/[^/]+)\/pulls\/\d+$/],        // close it
 ];

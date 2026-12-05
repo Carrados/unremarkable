@@ -21,8 +21,8 @@
 //            (called by the preview job, not by the agent)
 //   stuck    she can't do it by herself: the owner is told why
 
-import { SITES, previewUrl, PREVIEW_DOMAIN, flowOn } from './sites.js';
-import { DANCER_WORKFLOW, whoIs, github, checkPull, wakeFlo, addStep, tell, now, text, json } from './flo.js';
+import { SITES, previewUrl, previewHost, VERSION_FILE, flowOn } from './sites.js';
+import { DANCER_WORKFLOW, DANCER_PREVIEW_ENV, whoIs, github, checkPull, wakeFlo, addStep, tell, now, text, json } from './flo.js';
 
 const PER_RUN = 3;
 const STALE_HOURS = 3;
@@ -30,12 +30,27 @@ const FROM = 'Cloud Dancer';
 
 export async function dancerApi(request, env) {
   if (request.method !== 'POST') return json({ error: 'Use POST.' }, 405);
-  const wrong = await whoIs(request, DANCER_WORKFLOW).catch(e => `could not check: ${e.message}`);
-  if (wrong) { console.error('Cloud Dancer API refused:', wrong); return json({ error: 'Not authorised.' }, 401); }
   const action = new URL(request.url).pathname.replace(/^\/dancer\/api\//, '').replace(/\/$/, '');
+  // `ready` emails the owner a preview to publish, so only the preview job may call it, not the agent.
+  const wrong = await whoIs(request, DANCER_WORKFLOW, action === 'ready' ? DANCER_PREVIEW_ENV : undefined).catch(e => `could not check: ${e.message}`);
+  if (wrong) { console.error('Cloud Dancer API refused:', wrong); return json({ error: 'Not authorised.' }, 401); }
   let b = {};
   try { b = await request.json(); } catch { /* an empty body is fine for claim */ }
   return dancerAct(action, b, env);
+}
+
+// The commit a preview copy says it was made from (the file the preview job adds), or '' if it doesn't say.
+// Fetched fresh each time: the alias can be uploaded again later, so what was checked at `ready` is checked
+// again at publish.
+export async function previewCommit(previewHref) {
+  try {
+    const u = new URL(`/${VERSION_FILE}`, previewHref);
+    u.searchParams.set('at', String(Date.now()));
+    const res = await fetch(u, { redirect: 'manual', headers: { 'Cache-Control': 'no-cache' } });
+    if (!res.ok) return '';
+    const sha = (await res.text()).trim();
+    return /^[0-9a-f]{40}$/.test(sha) ? sha : '';
+  } catch { return ''; }
 }
 
 // Cloud Dancer's requests are everything that isn't flow: new ones not yet sorted, and fabric.
@@ -90,12 +105,16 @@ export async function dancerAct(action, b, env) {
     const preview = previewUrl(b.preview_url);
     if (!understood || !did) return json({ error: 'Give both understood and did.' }, 400);
     if (!pr || pr[1] !== repo) return json({ error: `pr_url must be a pull request on ${repo}.` }, 400);
-    if (!preview) return json({ error: `preview_url must be the https address of the preview copy, on ${PREVIEW_DOMAIN}: the address wrangler printed.` }, 400);
+    const host = previewHost(r.site, r.id);
+    if (!preview || !host || preview.hostname !== host) return json({ error: `preview_url must be on ${host}, the preview copy of request ${r.id}.` }, 400);
     const res = await github(env, 'GET', `/repos/${repo}/pulls/${pr[2]}`);
     if (!res.ok) return json({ error: `GitHub wouldn't show that pull request (error ${res.status}).` }, 502);
     const pull = await res.json();
     const bad = checkPull(pull, repo, r.id, 'dancer');
     if (bad) return json({ error: bad }, 400);
+    // The preview copy must say it was made from the commit the pull request is at.
+    const shown = await previewCommit(preview.href);
+    if (shown !== pull.head.sha) return json({ error: shown ? `The preview copy was made from ${shown}, not ${pull.head.sha}.` : `The preview copy doesn't say which commit it was made from (${VERSION_FILE}).` }, 400);
     // Publish merges this commit and nothing pushed after it: what the owner saw on the preview is what goes live.
     await env.DB.prepare(
       `UPDATE requests SET status = 'ready', status_at = ?, kind = 'fabric', understood = ?, did = ?, wrote = ?, branch = ?, pr_url = ?, preview_url = ?, commit_sha = ? WHERE id = ?`

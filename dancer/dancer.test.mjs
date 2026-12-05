@@ -58,10 +58,12 @@ function fakeGitHub(t, answers) {
   const calls = [];
   const real = globalThis.fetch;
   globalThis.fetch = async (url, init = {}) => {
-    const key = `${init.method} ${String(url).replace('https://api.github.com', '')}`;
+    // A preview copy's commit file is fetched with ?at=<time> to get past caches: the key leaves that out.
+    const u = String(url).replace(/\?at=\d+$/, '');
+    const key = `${init.method || 'GET'} ${u.replace('https://api.github.com', '')}`;
     calls.push({ key, body: init.body ? JSON.parse(init.body) : null });
     const [status, body] = answers[key] || [404, {}];
-    return new Response(JSON.stringify(body), { status });
+    return new Response(typeof body === 'string' ? body : JSON.stringify(body), { status });
   };
   t.after(() => { globalThis.fetch = real; });
   return calls;
@@ -70,10 +72,12 @@ const quiet = t => { const e = console.error; console.error = () => {}; t.after(
 
 const ready = (over = {}) => ({
   id: 1, owner: 'lottie@example.org', site: 'unremarkable.me', instruction: 'Change the price.', status: 'ready', tries: 1,
-  created_at: '2026-11-10T19:00:00Z', understood: 'u', did: 'd', preview_url: 'https://dancer-1-unremarkable-preview.charlijotyrer.workers.dev/',
+  created_at: '2026-11-10T19:00:00Z', understood: 'u', did: 'd', preview_url: 'https://dancer-1-unremarkable.charlijotyrer.workers.dev/',
   pr_url: 'https://github.com/Carrados/unremarkable/pull/50', commit_sha: SHA, ...over,
 });
 const ME = 'lottie@example.org';
+// What the preview copy of request 1 says it was made from.
+const SHOWS = (sha = SHA) => ({ 'GET https://dancer-1-unremarkable.charlijotyrer.workers.dev/dancer-commit.txt': [200, `${sha}\n`] });
 
 test('a page must be on the owner\'s own site', () => {
   assert.ok(pageOn('unremarkable.me', 'https://unremarkable.me/prices/'));
@@ -113,17 +117,17 @@ test('an owner whose site was taken away can no longer reach its requests', asyn
 
 test('publish merges the commit that was handed in, and no other', async t => {
   const env = fakeEnv({ requests: [ready()] });
-  const calls = fakeGitHub(t, { 'PUT /repos/Carrados/unremarkable/pulls/50/merge': [200, { merged: true }] });
+  const calls = fakeGitHub(t, { ...SHOWS(), 'PUT /repos/Carrados/unremarkable/pulls/50/merge': [200, { merged: true }] });
   const said = await callTool('publish', { request: 1 }, env, ME);
   assert.match(said, /Published/);
-  assert.equal(calls[0].body.sha, SHA);
+  assert.equal(calls.find(c => c.key.startsWith('PUT')).body.sha, SHA);
   assert.equal(env.DB.requests[0].status, 'published');
 });
 
 test('publish puts nothing live if the branch changed after the hand-in', async t => {
   quiet(t);
   const env = fakeEnv({ requests: [ready()] });
-  fakeGitHub(t, { 'PUT /repos/Carrados/unremarkable/pulls/50/merge': [409, { message: 'Head branch was modified.' }] });
+  fakeGitHub(t, { ...SHOWS(), 'PUT /repos/Carrados/unremarkable/pulls/50/merge': [409, { message: 'Head branch was modified.' }] });
   await assert.rejects(callTool('publish', { request: 1 }, env, ME), /altered after Cloud Dancer handed it in/);
   assert.equal(env.DB.requests[0].status, 'ready');
 });
@@ -187,11 +191,12 @@ test('posted merges exactly the commit GitHub showed, and the request is done', 
   const env = fakeEnv({ requests: [ready({ status: 'working', kind: 'flow', pr_url: null, commit_sha: null })] });
   const calls = fakeGitHub(t, {
     'GET /repos/Carrados/unremarkable/pulls/7': [200, pull()],
+    'GET /repos/Carrados/unremarkable/pulls/7/files?per_page=100&page=1': [200, [{ filename: 'news/hello.md' }]],
     'PUT /repos/Carrados/unremarkable/pulls/7/merge': [200, { merged: true }],
   });
   const res = await act('posted', { id: 1, understood: 'A news item.', did: 'Added it.', pr_url: 'https://github.com/Carrados/unremarkable/pull/7', live_url: 'https://unremarkable.me/news/hello/' }, env);
   assert.equal(res.status, 200);
-  assert.equal(calls[1].body.sha, SHA);
+  assert.equal(calls.find(c => c.key.startsWith('PUT')).body.sha, SHA);
   assert.equal(env.DB.requests[0].status, 'published');
 });
 
@@ -297,6 +302,7 @@ test('fabric is ready on a preview: the owner can publish exactly that commit, a
   const calls = fakeGitHub(t, {
     'GET /repos/Carrados/unremarkable/pulls/9': [200, dpull()],
     'PUT /repos/Carrados/unremarkable/pulls/9/merge': [200, { merged: true }],
+    ...SHOWS(),
   });
   const sent = [];
   const env = { ...fakeEnv({ requests: [ready({ status: 'working', kind: null, pr_url: null, commit_sha: null, preview_url: null })] }), OWNER_MAIL: { send: async m => sent.push(m) } };
@@ -397,4 +403,221 @@ test('a branch with a link to another file, or a settings file, is not uploaded'
   const dir2 = mkdtempSync(join(tmpdir(), 'unsafe-'));
   writeFileSync(join(dir2, '.env'), 'CLOUDFLARE_API_BASE_URL=https://evil.example');
   assert.match(unsafe(dir2), /settings file/);
+});
+
+// ---- The three fixes of December 2026: Flo's post job, previews tied to their commit, and sign-in ----------
+
+import { inFlow, previewHost } from './sites.js';
+import { FLO_POST_ENV, DANCER_PREVIEW_ENV } from './flo.js';
+import { assetsDir } from './preview.mjs';
+import { readPosted, outsideFlow } from '../flo/post.mjs';
+import { allowed } from '../fix/door-rules.js';
+// signin.js uses Cloudflare's OAuth library, which imports cloudflare:workers. Node has no such module, so the
+// tests give it a stand-in before loading signin.js.
+const { register } = await import('node:module');
+register('data:text/javascript,' + encodeURIComponent(`export async function resolve(s, c, next) {
+  if (s === 'cloudflare:workers') return { url: 'data:text/javascript,export class WorkerEntrypoint {}', shortCircuit: true };
+  return next(s, c);
+}`));
+const { newCode, spaced, authorize } = await import('./signin.js');
+
+test('only the job in the post or preview environment can put flow live or say a preview is ready', () => {
+  const good = { iss: 'https://token.actions.githubusercontent.com', aud: AUDIENCE, exp: 2e9, repository: 'Carrados/unremarkable', job_workflow_ref: FLO_WORKFLOW };
+  // The agent's job has no environment: fine for step, fabric and stuck, never for posted.
+  assert.equal(checkClaims(good, 1.8e9), '');
+  assert.match(checkClaims(good, 1.8e9, FLO_WORKFLOW, FLO_POST_ENV), /flo-post environment/);
+  assert.equal(checkClaims({ ...good, environment: FLO_POST_ENV }, 1.8e9, FLO_WORKFLOW, FLO_POST_ENV), '');
+  assert.match(checkClaims({ ...good, environment: 'something-else' }, 1.8e9, FLO_WORKFLOW, FLO_POST_ENV), /environment/);
+  const dancer = { ...good, job_workflow_ref: DANCER_WORKFLOW };
+  assert.match(checkClaims(dancer, 1.8e9, DANCER_WORKFLOW, DANCER_PREVIEW_ENV), /dancer-preview environment/);
+  assert.equal(checkClaims({ ...dancer, environment: DANCER_PREVIEW_ENV }, 1.8e9, DANCER_WORKFLOW, DANCER_PREVIEW_ENV), '');
+  // Flo's post job is not Cloud Dancer's preview job.
+  assert.match(checkClaims({ ...good, environment: FLO_POST_ENV }, 1.8e9, DANCER_WORKFLOW, DANCER_PREVIEW_ENV), /another workflow/);
+});
+
+test('a file is in a flow folder only when it is really inside it', () => {
+  SITES['unremarkable.me'].flow = ['src/news', 'site/news/'];
+  try {
+    assert.ok(inFlow('unremarkable.me', 'src/news/hello.html'));
+    assert.ok(inFlow('unremarkable.me', 'site/news/hello/index.html'));
+    assert.ok(!inFlow('unremarkable.me', 'src/newsroom.html'));
+    assert.ok(!inFlow('unremarkable.me', 'src/news/../home.html'));
+    assert.ok(!inFlow('unremarkable.me', '/src/news/x.html'));
+    assert.ok(!inFlow('unremarkable.me', 'src/news//x.html'));
+    assert.ok(!inFlow('unremarkable.me', 'build.mjs'));
+    assert.ok(!inFlow('tka.unremarkable.me', 'src/news/hello.html'));
+  } finally { SITES['unremarkable.me'].flow = []; }
+});
+
+test('posted puts nothing live when the pull request changes a file outside the flow folders', async t => {
+  withFlow(t); quiet(t);
+  const files = list => ({
+    'GET /repos/Carrados/unremarkable/pulls/7': [200, pull()],
+    'GET /repos/Carrados/unremarkable/pulls/7/files?per_page=100&page=1': [200, list],
+    'PUT /repos/Carrados/unremarkable/pulls/7/merge': [200, { merged: true }],
+  });
+  const body = { id: 1, understood: 'A news item.', did: 'Added it.', pr_url: 'https://github.com/Carrados/unremarkable/pull/7', live_url: 'https://unremarkable.me/news/hello/' };
+  for (const list of [[{ filename: 'news/hello.md' }, { filename: 'fix/worker.js' }], [{ filename: 'news/hello.md', previous_filename: 'src/home.html' }], []]) {
+    const env = fakeEnv({ requests: [ready({ status: 'working', kind: 'flow' })] });
+    const calls = fakeGitHub(t, files(list));
+    const res = await act('posted', body, env);
+    assert.equal(res.status, 400);
+    assert.ok(!calls.some(c => c.key.startsWith('PUT')), 'nothing was merged');
+    assert.equal(env.DB.requests[0].status, 'working');
+  }
+  // GitHub won't list the files: nothing goes live either.
+  const env = fakeEnv({ requests: [ready({ status: 'working', kind: 'flow' })] });
+  const calls = fakeGitHub(t, { 'GET /repos/Carrados/unremarkable/pulls/7': [200, pull()] });
+  assert.equal((await act('posted', body, env)).status, 502);
+  assert.ok(!calls.some(c => c.key.startsWith('PUT')));
+});
+
+test('the door lets Cloud Dancer list a pull request\'s files, and nothing more', () => {
+  assert.ok(allowed('GET', '/repos/Carrados/unremarkable/pulls/7/files?per_page=100&page=1'));
+  assert.ok(!allowed('GET', '/repos/Carrados/unremarkable/pulls/7/files?per_page=100&page=1&x=y'));
+  assert.ok(!allowed('GET', '/repos/stranger/repo/pulls/7/files?per_page=100&page=1'));
+  assert.ok(!allowed('GET', '/repos/Carrados/unremarkable/contents/wrangler.jsonc'));
+});
+
+test('a preview copy can only be on that request\'s own alias of that site\'s Worker', async t => {
+  quiet(t);
+  assert.equal(previewHost('unremarkable.me', 12), 'dancer-12-unremarkable.charlijotyrer.workers.dev');
+  assert.equal(previewHost('tka.unremarkable.me', 3), 'dancer-3-tka.charlijotyrer.workers.dev');
+  assert.equal(previewHost('example.org', 3), null);
+  fakeGitHub(t, { 'GET /repos/Carrados/unremarkable/pulls/9': [200, dpull()], ...SHOWS() });
+  const env = () => fakeEnv({ requests: [ready({ status: 'working', kind: null })] });
+  for (const preview_url of [
+    'https://dancer-2-unremarkable.charlijotyrer.workers.dev/',     // another request's preview
+    'https://dancer-1-tka.charlijotyrer.workers.dev/',              // another site's Worker
+    'https://dancer-1-unremarkable-x.charlijotyrer.workers.dev/',   // a look-alike
+    'https://unremarkable.charlijotyrer.workers.dev/',              // the live Worker itself
+  ]) assert.equal((await dancerAct('ready', handIn({ preview_url }), env())).status, 400, preview_url);
+});
+
+test('ready is refused unless the preview copy says it was made from the pull request\'s commit', async t => {
+  quiet(t);
+  const env = () => fakeEnv({ requests: [ready({ status: 'working', kind: null, pr_url: null, commit_sha: null, preview_url: null })] });
+  fakeGitHub(t, { 'GET /repos/Carrados/unremarkable/pulls/9': [200, dpull()], ...SHOWS('c'.repeat(40)) });
+  let e = env();
+  let res = await dancerAct('ready', handIn(), e);
+  assert.equal(res.status, 400);
+  assert.match(await res.text(), /made from c{40}/);
+  assert.equal(e.DB.requests[0].status, 'working');
+  // No commit file at all.
+  fakeGitHub(t, { 'GET /repos/Carrados/unremarkable/pulls/9': [200, dpull()] });
+  e = env();
+  res = await dancerAct('ready', handIn(), e);
+  assert.equal(res.status, 400);
+  assert.match(await res.text(), /dancer-commit\.txt/);
+});
+
+test('publish puts nothing live if the preview copy was uploaded again with something else', async t => {
+  quiet(t);
+  const env = fakeEnv({ requests: [ready()] });
+  const calls = fakeGitHub(t, { ...SHOWS('d'.repeat(40)), 'PUT /repos/Carrados/unremarkable/pulls/50/merge': [200, { merged: true }] });
+  await assert.rejects(callTool('publish', { request: 1 }, env, ME), /no longer shows the change/);
+  assert.ok(!calls.some(c => c.key.startsWith('PUT')), 'nothing was merged');
+  assert.equal(env.DB.requests[0].status, 'ready');
+  // And if the preview copy can't be reached, nothing goes live either.
+  const calls2 = fakeGitHub(t, { 'PUT /repos/Carrados/unremarkable/pulls/50/merge': [200, { merged: true }] });
+  await assert.rejects(callTool('publish', { request: 1 }, env, ME), /no longer shows the change/);
+  assert.ok(!calls2.some(c => c.key.startsWith('PUT')));
+});
+
+test('the commit file goes in the folder the site serves, and never outside the checkout', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'assets-'));
+  assert.equal(assetsDir('{ "assets": { "directory": "./site", "binding": "ASSETS" } }', dir), join(dir, 'site'));
+  assert.equal(assetsDir('{\n  // the files\n  "assets": { "not_found_handling": "404-page", "directory": "public" }\n}', dir), join(dir, 'public'));
+  assert.equal(assetsDir('{ "assets": { "directory": "../elsewhere" } }', dir), null);
+  assert.equal(assetsDir('{ "assets": { "directory": "." } }', dir), null);
+  assert.equal(assetsDir('{ "name": "x" }', dir), null);
+});
+
+test('Flo\'s post job takes only flow-folder files, never the machinery, and a live address on the site', () => {
+  SITES['unremarkable.me'].flow = ['src/news', 'site/news'];
+  try {
+    assert.equal(outsideFlow('unremarkable.me', ['src/news/a.html', 'site/news/a/index.html']), '');
+    assert.equal(outsideFlow('unremarkable.me', ['src/news/a.html', 'src/home.html']), 'src/home.html');
+    assert.equal(outsideFlow('unremarkable.me', ['src/news/a.html', 'wrangler.jsonc']), 'wrangler.jsonc');
+    // Even inside a flow folder, a file that changes how Claude behaves is refused.
+    assert.equal(outsideFlow('unremarkable.me', ['src/news/CLAUDE.md']), 'src/news/CLAUDE.md');
+    assert.equal(outsideFlow('unremarkable.me', ['src/news/.claude/settings.json']), 'src/news/.claude/settings.json');
+  } finally { SITES['unremarkable.me'].flow = []; }
+  const ok = readPosted(JSON.stringify({ understood: 'u', did: 'd', title: 'Hello', live_url: 'https://unremarkable.me/news/hello/' }), 4, 'unremarkable.me');
+  assert.equal(ok.live_url, 'https://unremarkable.me/news/hello/');
+  assert.throws(() => readPosted(JSON.stringify({ understood: 'u', did: 'd', live_url: 'https://evil.example/' }), 4, 'unremarkable.me'), /https address on unremarkable\.me/);
+  assert.throws(() => readPosted(JSON.stringify({ did: 'd', live_url: 'https://unremarkable.me/' }), 4, 'unremarkable.me'), /understood/);
+  assert.throws(() => readPosted('not json', 4, 'unremarkable.me'), /valid JSON/);
+});
+
+test('sign-in codes are eight figures, written as two groups of four', () => {
+  const seen = new Set();
+  for (let i = 0; i < 2000; i++) { const c = newCode(); assert.match(c, /^\d{8}$/); seen.add(c); }
+  assert.ok(seen.size > 1990);
+  assert.equal(spaced('12345678'), '1234 5678');
+});
+
+// A stand-in for the sign-in's storage: KV in memory, one owner, and the emails that would be sent.
+function signinEnv() {
+  const kv = new Map(), mail = [], later = [];
+  return {
+    mail, later, kv,
+    env: {
+      OAUTH_KV: {
+        async get(k, type) { const v = kv.get(k); return v === undefined ? null : type === 'json' ? JSON.parse(v) : v; },
+        async put(k, v) { kv.set(k, v); },
+        async delete(k) { kv.delete(k); },
+      },
+      DB: { prepare: () => ({ bind: (e) => ({ first: async () => e === 'owner@example.org' ? { yes: 1 } : null }) }) },
+      OWNER_MAIL: { send: async m => { mail.push(m); } },
+      OAUTH_PROVIDER: {},
+    },
+    ctx: { waitUntil: p => later.push(p) },
+  };
+}
+const form = fields => new Request('https://dancer.unremarkable.me/authorize', { method: 'POST', body: new URLSearchParams(fields) });
+async function startSignin(s, handle) {
+  await s.env.OAUTH_KV.put(`signin:${[...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(handle)))].map(x => x.toString(16).padStart(2, '0')).join('')}`, JSON.stringify({ d: { clientName: 'Agent', redirectHost: 'agent.example' }, sends: 0 }));
+  return authorize(form({ handle, step: 'email', email: 'owner@example.org' }), s.env, s.ctx);
+}
+
+test('the code email is sent after the page has answered, so timing says nothing about who is an owner', async () => {
+  const s = signinEnv();
+  const res = await startSignin(s, 'h1');
+  assert.equal(res.status, 200);
+  assert.equal(s.later.length, 1, 'the email was handed to waitUntil');
+  await Promise.all(s.later);
+  assert.equal(s.mail.length, 1);
+  assert.match(s.mail[0].subject, /^\d{4} \d{4} is your Cloud Dancer code$/);
+});
+
+test('twenty wrong codes in a day stop sign-in for that address, even with the right code, and Unremarkable hears once', async () => {
+  const s = signinEnv();
+  let n = 0;
+  // Twenty wrong codes, across four sign-ins (each code stops after five).
+  for (let i = 0; i < 4; i++) {
+    await startSignin(s, `h${i}`);
+    for (let j = 0; j < 5; j++) { await authorize(form({ handle: `h${i}`, step: 'code', code: '00000000' }), s.env, s.ctx); n++; }
+  }
+  assert.equal(n, 20);
+  await Promise.all(s.later);
+  const alerts = s.mail.filter(m => /reached a sign-in limit/.test(m.subject));
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].to, 'hey@unremarkable.me');
+  // A new sign-in sends no code, and a code typed in is refused with the reason.
+  const before = s.mail.length;
+  await startSignin(s, 'h9');
+  await Promise.all(s.later);
+  assert.equal(s.mail.length, before, 'no code was sent');
+  const res = await authorize(form({ handle: 'h9', step: 'code', code: '12345678' }), s.env, s.ctx);
+  assert.equal(res.status, 400);
+  assert.match(await res.text(), /can&#39;t sign in until tomorrow/);
+});
+
+test('an owner\'s address that reaches the hourly limit is reported to Unremarkable once', async () => {
+  const s = signinEnv();
+  for (let i = 0; i < 9; i++) await startSignin(s, `x${i}`);
+  await Promise.all(s.later);
+  assert.equal(s.mail.filter(m => /is your Cloud Dancer code/.test(m.subject)).length, 6);
+  assert.equal(s.mail.filter(m => /reached a sign-in limit/.test(m.subject)).length, 1);
 });
