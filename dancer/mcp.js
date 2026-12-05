@@ -5,6 +5,7 @@
 
 import { SITES, pageOn } from './sites.js';
 import { github, wakeFlo, wakeDancer } from './flo.js';
+import { previewCommit } from './fabric.js';
 
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_TRIES = 3;
@@ -189,6 +190,9 @@ export async function callTool(name, args, env, owner) {
     if (r.status !== 'ready') throw new Error(`Request ${r.id} can't be published: ${standing(r)}`);
     const pr = /^https:\/\/github\.com\/([A-Za-z0-9-]+\/[A-Za-z0-9._-]+)\/pull\/(\d+)$/.exec(r.pr_url || '');
     if (!pr || pr[1] !== SITES[r.site].repo || !/^[0-9a-f]{40}$/.test(r.commit_sha || '')) throw new Error(`Request ${r.id} has no change that can be published. Send it back to try again.`);
+    // The preview copy is checked again: its alias can be uploaded again after `ready`, so the owner may have
+    // seen something else. It must still say it was made from the commit that was handed in.
+    if (await previewCommit(r.preview_url) !== r.commit_sha) throw new Error(`Request ${r.id} wasn't published. The preview copy no longer shows the change Cloud Dancer handed in, so what you saw may not be what would go live. Nothing went live. Send it back to try again.`);
     // Publish merges the commit that was handed in, the one the preview copy was made from.
     // If anything was added to the branch afterwards, GitHub refuses with 409 and nothing goes live.
     const res = await github(env, 'PUT', `/repos/${pr[1]}/pulls/${pr[2]}/merge`, { merge_method: 'merge', commit_title: `Cloud Dancer: request ${r.id} (${r.site})`, sha: r.commit_sha });

@@ -62,18 +62,19 @@ Still to do:
 - **Is the preview private?** The branch, the pull request and the hand-in file are public before the owner approves, because the repo is public. The preview address is guessable from the request number and needs no sign-in. Either make site repos private, or stop calling the preview "private" in the connector's wording.
 - `phix.yml`: done. It prints report numbers and sites only, and `display_report` is off.
 
-### 4. The preview is not fully tied to the commit. Partly done.
+### 4. The preview is not fully tied to the commit. Done (5 December 2026).
 
 At "ready", the Worker takes the preview address from the caller and only checks it ends in the account's workers.dev domain (`previewUrl` in `sites.js`). Nothing checks it was built from the commit that will be merged.
 
 What changed: the preview job now builds the address itself from wrangler's output, from the commit GitHub named, and the agent is no longer allowed the `ready` command.
 
-Still to do:
+Done on 5 December 2026:
 
-- The agent's job can still mint the run's identity token, so a determined misuse could call `ready` by hand. Have the Worker work out the expected host itself (`dancer-<id>-<worker>.<account>.workers.dev`) and refuse any other.
-- Serve the commit id on the preview (a small `version.txt`), and have `ready` and `publish` both fetch and compare it. The alias `dancer-<id>` can be uploaded again later, so check at publish, not only at ready.
+- The preview job runs in the GitHub environment `dancer-preview`, so its identity token carries `environment: dancer-preview`. The Worker takes `ready` only from such a token. The agent's job has no environment, so it can't mint one.
+- The Worker works out the host itself (`previewHost` in `sites.js`: `dancer-<id>-<worker>.charlijotyrer.workers.dev`, with each site's Worker name in `SITES`) and refuses any other.
+- The preview job adds `dancer-commit.txt`, holding the commit, to the files it uploads (never to the repo). `ready` fetches it and refuses unless it matches the pull request's commit; `publish` fetches it again and refuses unless it still matches the commit handed in, so an alias uploaded again later can't be published by mistake.
 
-### 5. Flow has no server-side limit. Partly done.
+### 5. Flow has no server-side limit. Done (5 December 2026).
 
 The Worker merged whatever was in Flo's pull request (`posted` in `flo.js`). It did not check that the site had any flow shapes, or that only flow files changed. `FLOW.md` says "none yet", but only the agents read it. The sort between flow and fabric is a model's judgement, and the approval gate hung on it. Flo was live, with a token that could push and merge, so a misled Cloud Dancer calling `flow` was a way to put a change live, Worker code included, with no preview and no owner.
 
@@ -83,20 +84,20 @@ What changed:
 - While it is off, the Worker refuses Cloud Dancer's `flow` and Flo's `posted`, and Flo's `claim` sends any flow request for that site back to Cloud Dancer as fabric.
 - Flo's run holds no token that can push (finding 2).
 
-Still to do, before flow is turned on for any site:
+Done on 5 December 2026:
 
-- Before merging, ask GitHub for the pull request's changed files and refuse anything outside that site's `flow` folders. The door needs one more allowed call for that.
-- Give Flo's run Cloud Dancer's shape: an agent job with no keys, and a job with no model that pushes her branch.
+- Before merging, `posted` asks GitHub for the pull request's changed files (and the old name of any renamed one) and refuses if any is outside that site's `flow` folders, or if GitHub won't list them. The door allows that one more call.
+- Flo's run has Cloud Dancer's shape: the agent's job holds no key and hands in a bundle and `posted-<id>.json`; the post job (`flo/post.mjs`, no model) checks every file is in a flow folder and not machinery, pushes `flo/request-<id>`, opens the pull request and calls `posted`. It runs in the GitHub environment `flo-post`, and the Worker takes `posted` only from that environment's token.
 
-### 6. The sign-in code can be guessed slowly, and sign-in can be blocked. To do.
+### 6. The sign-in code can be guessed slowly, and sign-in can be blocked. Mostly done (5 December 2026).
 
 Six codes an hour with five tries each is 30 guesses an hour against one address, out of a million. Kept up for a year, that is roughly a one in four chance, though the owner would get six emails an hour. The same hourly limit lets anyone who knows the address stop the owner signing in. Owners who are already signed in are not affected.
 
-- Use eight figures.
-- Cap wrong tries for one address across a day, not only for one code.
-- Email Unremarkable when an address hits a limit.
-- The hourly count in KV is read, then written, so two requests at once can both pass. Small.
-- Sending the email is awaited, so the page answers more slowly for a real owner. That can tell a watcher who is an owner. Send it with `ctx.waitUntil`.
+- Eight figures: done.
+- Wrong tries for one address are capped at 20 a UK day, across every sign-in and whether or not it is an owner's address: done. With eight figures that is about one chance in 14,000 a year. The cap can still be used to keep an owner out for a day, which is why Unremarkable hears about it.
+- Unremarkable (`ALERT_EMAIL`, or hey@unremarkable.me) is emailed once when an owner's address reaches the hourly or the daily limit: done.
+- Sending the code is no longer awaited (`ctx.waitUntil`): done.
+- Still to do, small: the hourly and daily counts in KV are read, then written, so two requests at once can both pass. Counting in D1 with one statement would close it.
 
 ### 7. Smaller points. To do.
 

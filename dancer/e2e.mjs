@@ -12,7 +12,7 @@ import { readFileSync } from 'node:fs';
 const B = 'http://localhost:8787', LOG = process.argv[2];
 const ok = (c, m) => { console.log(`${c ? 'PASS' : 'FAIL'}  ${m}`); if (!c) process.exitCode = 1; };
 const b64 = b => b.toString('base64url');
-const lastCode = email => { const m = [...readFileSync(LOG, 'utf8').matchAll(new RegExp(`code for ${email.replace('.', '\\.')}: (\\d{6})`, 'g'))]; return m.length ? m[m.length - 1][1] : null; };
+const lastCode = email => { const m = [...readFileSync(LOG, 'utf8').matchAll(new RegExp(`code for ${email.replace('.', '\\.')}: (\\d{8})`, 'g'))]; return m.length ? m[m.length - 1][1] : null; };
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const REDIR = 'https://claude.ai/api/mcp/auth_callback';
 
@@ -42,7 +42,7 @@ ok(!/form-action/.test(s.res.headers.get('content-security-policy') || ''), 'the
 let r = await post(s.cookie, { handle: s.handle, step: 'email', email: 'stranger@example.org' });
 let t = await r.text(); await wait(300);
 ok(r.status === 200 && /Enter your code/.test(t) && lastCode('stranger@example.org') === null, 'a stranger sees the same page and is sent nothing');
-r = await post(s.cookie, { handle: s.handle, step: 'code', code: '123456' });
+r = await post(s.cookie, { handle: s.handle, step: 'code', code: '12345678' });
 ok(r.status === 400, 'a stranger cannot get in with a guess');
 
 // 3. An owner, wrong code then right code
@@ -50,7 +50,7 @@ s = await start();
 r = await post(s.cookie, { handle: s.handle, step: 'email', email: ' Owner@Example.org ' }); await r.text(); await wait(300);
 const code = lastCode('owner@example.org');
 ok(!!code, 'an owner is sent a code');
-r = await post(s.cookie, { handle: s.handle, step: 'code', code: code === '000000' ? '111111' : '000000' });
+r = await post(s.cookie, { handle: s.handle, step: 'code', code: code === '00000000' ? '11111111' : '00000000' });
 ok(r.status === 400 && /isn&#39;t the code/.test(await r.text()), 'a wrong code is refused');
 // Another browser (no cookie) cannot finish this sign-in even with the right code
 r = await post('', { handle: s.handle, step: 'code', code });
@@ -59,7 +59,7 @@ ok(r.status !== 302, 'the right code in another browser does not finish the sign
 s = await start();
 r = await post(s.cookie, { handle: s.handle, step: 'email', email: 'owner@example.org' }); await r.text(); await wait(300);
 const code2 = lastCode('owner@example.org');
-r = await post(s.cookie, { handle: s.handle, step: 'code', code: `${code2.slice(0, 3)} ${code2.slice(3)}` });
+r = await post(s.cookie, { handle: s.handle, step: 'code', code: `${code2.slice(0, 4)} ${code2.slice(4)}` });
 const loc = r.headers.get('location') || '';
 ok(r.status === 302 && loc.startsWith(REDIR) && loc.includes('state=xyz'), 'the right code signs the owner in and returns to the agent');
 r = await post(s.cookie, { handle: s.handle, step: 'code', code: code2 });
